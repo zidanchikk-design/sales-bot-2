@@ -2,8 +2,11 @@ import os
 import json
 import logging
 import re
+import io
+import asyncio
 import threading
 import time
+from collections import OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 from telegram import Update
@@ -11,6 +14,7 @@ from telegram.ext import Application, MessageHandler, filters, ContextTypes
 import google.generativeai as genai
 import gspread
 from google.oauth2.service_account import Credentials
+import openpyxl
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -18,7 +22,7 @@ logger = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
-SHEET_NAME = os.environ.get("SHEET_NAME", "Продажи с 12 окт 26")
+SHEET_NAME = os.environ.get("SHEET_NAME", "Продажи с 20 окт 26")
 INVENTORY_SHEET = os.environ.get("INVENTORY_SHEET", "Опись")
 GOOGLE_CREDS_JSON = os.environ["GOOGLE_CREDS_JSON"]
 PORT = int(os.environ.get("PORT", 8080))
@@ -260,6 +264,180 @@ def extract_sales_from_images(images: list, current_date: str = "") -> list:
     items = json.loads(raw)
     return items if isinstance(items, list) else [items]
 
+# ─── ИМПОРТ ПОЗИЦИЙ ИЗ ОТЧЁТА ОФД ─────────────────────────────────────────────
+
+SERVICE_SHEET = os.environ.get("SERVICE_SHEET", "Загружено чеков")
+
+# Цвета чеков (фиолетовый первым). Соседние чеки всегда разного цвета.
+RECEIPT_COLORS = [
+    (0.82, 0.72, 0.95),  # фиолетовый
+    (1.00, 0.95, 0.60),  # жёлтый
+    (0.72, 0.90, 0.72),  # зелёный
+    (1.00, 0.80, 0.60),  # оранжевый
+    (0.70, 0.85, 0.98),  # голубой
+    (0.98, 0.76, 0.86),  # розовый
+    (0.65, 0.90, 0.88),  # бирюзовый
+    (0.85, 0.95, 0.60),  # салатовый
+]
+
+OFD_COLUMNS = {
+    'fp': 'ФП',
+    'doc': 'Номер документа',
+    'kind': 'Признак расчета (тег 1054)',
+    'dt': 'Дата/время',
+    'name': 'Наименование',
+    'qty': 'Количество единиц измерения в чеке',
+    'sum': 'Сумма товара',
+    'pos': 'Номер товара в чеке',
+}
+
+def _num(x):
+    try:
+        return float(x or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+def _clean(x):
+    f = float(x)
+    return int(f) if f == int(f) else round(f, 2)
+
+def _key_part(x):
+    try:
+        return str(int(float(x)))
+    except (TypeError, ValueError):
+        return str(x).strip()
+
+def parse_ofd_positions(file_bytes: bytes) -> list:
+    """Читает выгрузку ОФД с позициями. Возвращает чеки по порядку времени:
+    [{key, dt, refund, items: [(name, qty, sum), ...]}]"""
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        raise ValueError("Файл пустой")
+    headers = [str(h).strip() if h is not None else '' for h in rows[0]]
+    idx = {}
+    missing = []
+    for k, title in OFD_COLUMNS.items():
+        if title in headers:
+            idx[k] = headers.index(title)
+        else:
+            missing.append(title)
+    if missing:
+        raise ValueError(
+            "В файле нет колонок с наименованиями товаров (" + ", ".join(missing[:3]) +
+            "). Похоже, это обычная выгрузка чеков без позиций."
+        )
+
+    receipts = OrderedDict()
+    for row in rows[1:]:
+        dt = row[idx['dt']]
+        name = row[idx['name']]
+        if not isinstance(dt, datetime) or not name:
+            continue
+        key = f"{_key_part(row[idx['fp']])}-{_key_part(row[idx['doc']])}"
+        refund = 'возврат' in str(row[idx['kind']] or '').lower()
+        rec = receipts.setdefault(key, {'key': key, 'dt': dt, 'refund': refund, 'items': []})
+        qty = _num(row[idx['qty']])
+        total = _num(row[idx['sum']])
+        if refund:
+            qty, total = -abs(qty), -abs(total)
+        rec['items'].append((_num(row[idx['pos']]), str(name).strip(), qty, total))
+
+    result = sorted(receipts.values(), key=lambda r: r['dt'])
+    for r in result:
+        r['items'] = [(n, q, t) for _, n, q, t in sorted(r['items'], key=lambda x: x[0])]
+    return result
+
+def build_import_plan(receipts: list, done_keys: set, start_row: int, color_base: int):
+    """Чистая функция: решает какие строки писать и каким цветом красить."""
+    new = [r for r in receipts if r['key'] not in done_keys]
+    skipped = len(receipts) - len(new)
+    values, color_ranges = [], []
+    row = start_row
+    for i, rec in enumerate(new):
+        first = row
+        for name, qty, total in rec['items']:
+            values.append([rec['dt'].strftime('%d.%m.%Y'), name, _clean(qty), _clean(total)])
+            row += 1
+        color_ranges.append((first, row - 1, RECEIPT_COLORS[(color_base + i) % len(RECEIPT_COLORS)]))
+    return new, skipped, values, color_ranges
+
+def get_service_sheet():
+    sp = get_client()
+    try:
+        return sp.worksheet(SERVICE_SHEET)
+    except gspread.WorksheetNotFound:
+        return sheets_call_with_retry(lambda: sp.add_worksheet(title=SERVICE_SHEET, rows=5000, cols=2))
+
+def import_ofd_report(file_bytes: bytes) -> dict:
+    receipts = parse_ofd_positions(file_bytes)
+    if not receipts:
+        raise ValueError("В файле не нашлось ни одного чека с товарами")
+
+    service = get_service_sheet()
+    done_keys = set(k for k in sheets_call_with_retry(lambda: service.col_values(1)) if k)
+    main_sheet = get_main_sheet()
+    start_row = get_next_row(main_sheet)
+
+    new, skipped, values, color_ranges = build_import_plan(receipts, done_keys, start_row, len(done_keys))
+    result = {
+        'receipts': len(new), 'items': len(values), 'skipped': skipped,
+        'sum': sum(v[3] for v in values),
+        'refunds': sum(1 for r in new if r['refund']),
+        'date_from': min(r['dt'] for r in receipts), 'date_to': max(r['dt'] for r in receipts),
+        'start_row': start_row, 'end_row': start_row + len(values) - 1,
+    }
+    if not values:
+        return result
+
+    end_row = start_row + len(values) - 1
+    sheets_call_with_retry(lambda: main_sheet.update(
+        f'B{start_row}:E{end_row}', values, value_input_option='USER_ENTERED'))
+
+    requests = [{
+        'repeatCell': {
+            'range': {'sheetId': main_sheet.id, 'startRowIndex': a - 1, 'endRowIndex': b,
+                      'startColumnIndex': 1, 'endColumnIndex': 5},
+            'cell': {'userEnteredFormat': {'backgroundColor': {'red': c[0], 'green': c[1], 'blue': c[2]}}},
+            'fields': 'userEnteredFormat.backgroundColor',
+        }
+    } for a, b, c in color_ranges]
+    sheets_call_with_retry(lambda: main_sheet.spreadsheet.batch_update({'requests': requests}))
+
+    # Запоминаем внесённые чеки, чтобы повторная загрузка не задвоила продажи
+    sheets_call_with_retry(lambda: service.append_rows([[r['key']] for r in new]))
+    logger.info(f"ОФД: внесено {len(new)} чеков, {len(values)} позиций, строки {start_row}-{end_row}")
+    return result
+
+def format_import_result(r: dict) -> str:
+    if r['items'] == 0:
+        return (f"ℹ️ Все {r['skipped']} чеков из файла уже были внесены раньше — ничего не добавлено.")
+    lines = [
+        f"✅ Внесено: {r['receipts']} чеков, {r['items']} позиций на {format(r['sum'], ',.0f').replace(',', ' ')} ₽",
+        f"📅 Период: {r['date_from']:%d.%m}–{r['date_to']:%d.%m.%Y}",
+        f"📍 Строки {r['start_row']}–{r['end_row']} на листе «{SHEET_NAME}»",
+        "🎨 Каждый чек выделен своим цветом",
+    ]
+    if r['refunds']:
+        lines.append(f"↩️ Возвратов: {r['refunds']} (внесены со знаком минус)")
+    if r['skipped']:
+        lines.append(f"⏭ Пропущено {r['skipped']} чеков — они уже были внесены раньше")
+    return "\n".join(lines)
+
+async def handle_ofd_file(msg, context):
+    await msg.reply_text("⏳ Читаю отчёт ОФД...")
+    try:
+        file = await context.bot.get_file(msg.document.file_id)
+        file_bytes = bytes(await file.download_as_bytearray())
+        result = await asyncio.to_thread(import_ofd_report, file_bytes)
+        await msg.reply_text(format_import_result(result))
+    except ValueError as e:
+        await msg.reply_text(f"❌ {e}")
+    except Exception as e:
+        logger.error(f"Ошибка импорта ОФД: {e}", exc_info=True)
+        await msg.reply_text(f"❌ Ошибка: {str(e)[:200]}")
+
 # ─── ОБРАБОТЧИКИ TELEGRAM ─────────────────────────────────────────────────────
 
 chat_dates: dict = {}
@@ -319,6 +497,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg.photo and not msg.document:
         return
 
+    if msg.document and (msg.document.file_name or '').lower().endswith('.xlsx'):
+        await handle_ofd_file(msg, context)
+        return
+
     current_date = chat_dates.get(chat_id, datetime.now().strftime("%d.%m.%y"))
     caption = msg.caption or ""
 
@@ -355,7 +537,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ─── ЗАПУСК ───────────────────────────────────────────────────────────────────
 
-def main():
+async def main():
     t = threading.Thread(target=run_health_server, daemon=True)
     t.start()
     logger.info(f"Health check сервер запущен на порту {PORT}")
@@ -363,7 +545,10 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, handle_message))
     logger.info("Бот запущен!")
-    app.run_polling(drop_pending_updates=True)
+    async with app:
+        await app.start()
+        await app.updater.start_polling(drop_pending_updates=True)
+        await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
